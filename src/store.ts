@@ -831,6 +831,12 @@ export type Store = {
   deactivateDocument: (collectionName: string, path: string) => void;
   getActiveDocumentPaths: (collectionName: string) => string[];
 
+  // Session collection operations
+  indexRawContent: (collection: string, key: string, title: string, content: string) => Promise<{ hash: string; isNew: boolean }>;
+  flushCollection: (collection: string) => number;
+  purgeStaleSessionCollections: (maxAgeMs?: number) => number;
+  embedContentInline: (hash: string, content: string) => Promise<number>;
+
   // Vector/embedding operations
   getHashesForEmbedding: () => { hash: string; body: string; path: string }[];
   clearAllEmbeddings: () => void;
@@ -913,6 +919,12 @@ export function createStore(dbPath?: string): Store {
     updateDocument: (documentId: number, title: string, hash: string, modifiedAt: string) => updateDocument(db, documentId, title, hash, modifiedAt),
     deactivateDocument: (collectionName: string, path: string) => deactivateDocument(db, collectionName, path),
     getActiveDocumentPaths: (collectionName: string) => getActiveDocumentPaths(db, collectionName),
+
+    // Session collection operations
+    indexRawContent: (collection: string, key: string, title: string, content: string) => indexRawContent(db, collection, key, title, content),
+    flushCollection: (collection: string) => flushCollection(db, collection),
+    purgeStaleSessionCollections: (maxAgeMs?: number) => purgeStaleSessionCollections(db, maxAgeMs),
+    embedContentInline: (hash: string, content: string) => embedContentInline(db, hash, content),
 
     // Vector/embedding operations
     getHashesForEmbedding: () => getHashesForEmbedding(db),
@@ -1350,6 +1362,131 @@ export function getActiveDocumentPaths(db: Database, collectionName: string): st
     SELECT path FROM documents WHERE collection = ? AND active = 1
   `).all(collectionName) as { path: string }[];
   return rows.map(r => r.path);
+}
+
+// =============================================================================
+// Session collection operations
+// =============================================================================
+
+/**
+ * Index raw content into a collection. Hashes the content, inserts into
+ * content-addressable storage, and creates/updates a document record.
+ * Returns the content hash and whether the content is new (not a duplicate).
+ */
+export async function indexRawContent(
+  db: Database,
+  collection: string,
+  key: string,
+  title: string,
+  content: string
+): Promise<{ hash: string; isNew: boolean }> {
+  const hash = await hashContent(content);
+  const now = new Date().toISOString();
+  const existing = findActiveDocument(db, collection, key);
+
+  insertContent(db, hash, content, now);
+  insertDocument(db, collection, key, title, hash, now, now);
+
+  return { hash, isNew: !existing || existing.hash !== hash };
+}
+
+/**
+ * Flush all documents in a collection by deactivating them,
+ * then cleaning up orphaned content and vectors.
+ * Returns the number of documents deactivated.
+ */
+export function flushCollection(db: Database, collection: string): number {
+  const result = db.prepare(
+    `UPDATE documents SET active = 0 WHERE collection = ? AND active = 1`
+  ).run(collection);
+
+  if (result.changes > 0) {
+    cleanupOrphanedContent(db);
+    cleanupOrphanedVectors(db);
+  }
+
+  return result.changes;
+}
+
+/**
+ * Purge stale session collections (_ctx/*) whose most recent document
+ * is older than the given threshold. Intended for cleanup of crashed sessions.
+ */
+export function purgeStaleSessionCollections(
+  db: Database,
+  maxAgeMs: number = 86_400_000
+): number {
+  const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+  const stale = db.prepare(`
+    SELECT collection, MAX(modified_at) as latest
+    FROM documents
+    WHERE collection LIKE '_ctx/%' AND active = 1
+    GROUP BY collection
+    HAVING MAX(modified_at) < ?
+  `).all(cutoff) as { collection: string; latest: string }[];
+
+  let total = 0;
+  for (const { collection } of stale) {
+    total += flushCollection(db, collection);
+  }
+  return total;
+}
+
+/**
+ * Embed content inline after indexing. Chunks the content, embeds all chunks,
+ * and inserts into content_vectors + vectors_vec tables. Best-effort: returns 0
+ * if embeddings already exist, LLM is unavailable, or sqlite-vec is not loaded.
+ */
+export async function embedContentInline(
+  db: Database,
+  hash: string,
+  content: string
+): Promise<number> {
+  // Skip if content already has embeddings
+  const existing = db.prepare(
+    `SELECT 1 FROM content_vectors WHERE hash = ? LIMIT 1`
+  ).get(hash);
+  if (existing) return 0;
+
+  // Skip if sqlite-vec not available
+  if (!_sqliteVecAvailable) return 0;
+
+  // Best-effort: skip if LLM not available
+  let llm: LlamaCpp;
+  try {
+    llm = getDefaultLlamaCpp();
+  } catch {
+    return 0;
+  }
+
+  const chunks = chunkDocument(content);
+  if (chunks.length === 0) return 0;
+
+  const texts = chunks.map(c => formatDocForEmbedding(c.text));
+  const results = await llm.embedBatch(texts);
+
+  // Get dimensions from first successful embedding
+  const firstResult = results.find(r => r !== null);
+  if (!firstResult) return 0;
+
+  ensureVecTableInternal(db, firstResult.embedding.length);
+
+  const now = new Date().toISOString();
+  const model = firstResult.model;
+  let embedded = 0;
+
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    if (!result) continue;
+    insertEmbedding(
+      db, hash, i, chunks[i]!.pos,
+      new Float32Array(result.embedding),
+      model, now
+    );
+    embedded++;
+  }
+
+  return embedded;
 }
 
 export { formatQueryForEmbedding, formatDocForEmbedding };

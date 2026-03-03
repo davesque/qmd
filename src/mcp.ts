@@ -20,6 +20,11 @@ import {
   extractSnippet,
   addLineNumbers,
   structuredSearch,
+  indexRawContent,
+  flushCollection,
+  purgeStaleSessionCollections,
+  embedContentInline,
+  extractTitle,
   DEFAULT_MULTI_GET_MAX_BYTES,
 } from "./store.js";
 import type { Store, StructuredSubSearch } from "./store.js";
@@ -522,6 +527,70 @@ Intent-aware lex (C++ performance, not sports):
     }
   );
 
+  // ---------------------------------------------------------------------------
+  // Tool: index (Index raw content into a session collection)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "index",
+    {
+      title: "Index Content",
+      description: "Index raw text content into a session-scoped collection for hybrid search. Content is chunked, stored in FTS5, and (if available) embedded for vector search. Use `query` to search indexed content afterward.",
+      annotations: { readOnlyHint: false, openWorldHint: false },
+      inputSchema: {
+        content: z.string().describe("Raw text or markdown content to index"),
+        source: z.string().describe("Label for the indexed content (e.g., 'test output', 'API docs')"),
+        session: z.string().describe("Session ID — content is scoped to this session"),
+      },
+    },
+    async ({ content, source, session }) => {
+      const collection = `_ctx/${session}`;
+      const title = extractTitle(content, source);
+      const { hash, isNew } = await indexRawContent(store.db, collection, source, title, content);
+
+      // Inline embedding (best-effort, non-blocking for search)
+      let embeddedChunks = 0;
+      if (isNew) {
+        embeddedChunks = await embedContentInline(store.db, hash, content);
+      }
+
+      const msg = [
+        `Indexed "${source}" into ${collection}${embeddedChunks > 0 ? ` (${embeddedChunks} embedding chunks)` : ""}.`,
+        `Search with: query tool, collections: ["${collection}"]`,
+      ];
+
+      return {
+        content: [{ type: "text", text: msg.join("\n") }],
+        structuredContent: { embedded: embeddedChunks, collection },
+      };
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // Tool: flush (Clean up session collection)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "flush",
+    {
+      title: "Flush Session",
+      description: "Remove all indexed content for a session. Call this when a session ends to free resources.",
+      annotations: { readOnlyHint: false, openWorldHint: false },
+      inputSchema: {
+        session: z.string().describe("Session ID to flush"),
+      },
+    },
+    async ({ session }) => {
+      const collection = `_ctx/${session}`;
+      const flushed = flushCollection(store.db, collection);
+
+      return {
+        content: [{ type: "text", text: `Flushed ${flushed} documents from session ${session}.` }],
+        structuredContent: { flushed, collection },
+      };
+    }
+  );
+
   return server;
 }
 
@@ -552,6 +621,13 @@ export type HttpServerHandle = {
  */
 export async function startMcpHttpServer(port: number, options?: { quiet?: boolean }): Promise<HttpServerHandle> {
   const store = createStore();
+
+  // Clean up stale session collections from crashed sessions (older than 24h)
+  const purged = purgeStaleSessionCollections(store.db);
+  if (purged > 0) {
+    console.error(`Purged ${purged} stale session documents on startup`);
+  }
+
   const mcpServer = createMcpServer(store);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID(),
@@ -657,6 +733,51 @@ export async function startMcpHttpServer(port: number, options?: { quiet?: boole
         nodeRes.writeHead(200, { "Content-Type": "application/json" });
         nodeRes.end(JSON.stringify({ results: formatted }));
         log(`${ts()} POST /query ${params.searches.length} queries (${Date.now() - reqStart}ms)`);
+        return;
+      }
+
+      // REST endpoint: POST /index — index raw content into a session collection
+      if (pathname === "/index" && nodeReq.method === "POST") {
+        const rawBody = await collectBody(nodeReq);
+        const params = JSON.parse(rawBody);
+
+        if (!params.content || !params.source || !params.session) {
+          nodeRes.writeHead(400, { "Content-Type": "application/json" });
+          nodeRes.end(JSON.stringify({ error: "Missing required fields: content, source, session" }));
+          return;
+        }
+
+        const collection = `_ctx/${params.session}`;
+        const title = extractTitle(params.content, params.source);
+        const { hash, isNew } = await indexRawContent(store.db, collection, params.source, title, params.content);
+
+        let embeddedChunks = 0;
+        if (isNew) {
+          embeddedChunks = await embedContentInline(store.db, hash, params.content);
+        }
+
+        nodeRes.writeHead(200, { "Content-Type": "application/json" });
+        nodeRes.end(JSON.stringify({ embedded: embeddedChunks, collection }));
+        log(`${ts()} POST /index "${params.source}" embedded=${embeddedChunks} (${Date.now() - reqStart}ms)`);
+        return;
+      }
+
+      // REST endpoint: POST /flush — flush a session collection
+      if (pathname === "/flush" && nodeReq.method === "POST") {
+        const rawBody = await collectBody(nodeReq);
+        const params = JSON.parse(rawBody);
+
+        if (!params.session) {
+          nodeRes.writeHead(400, { "Content-Type": "application/json" });
+          nodeRes.end(JSON.stringify({ error: "Missing required field: session" }));
+          return;
+        }
+
+        const collection = `_ctx/${params.session}`;
+        const flushed = flushCollection(store.db, collection);
+        nodeRes.writeHead(200, { "Content-Type": "application/json" });
+        nodeRes.end(JSON.stringify({ flushed, collection }));
+        log(`${ts()} POST /flush session=${params.session} flushed=${flushed} (${Date.now() - reqStart}ms)`);
         return;
       }
 
